@@ -4,7 +4,7 @@ from io import BytesIO
 import pytest
 import httpx
 from PIL import Image
-from app.ha import HAClient
+from app.ha import HAClient, redact, redact_data
 from app.brand import render_icon,validate_png
 from app.integrations import IntegrationManager,IntegrationError,safe_relative
 from app.agent import AgentBridge,Jobs
@@ -87,3 +87,47 @@ def test_agent_requires_icon_for_new_install_and_can_generate_it(tmp_path):
     icon=bridge.tool('generate_integration_icon',{'domain':'exchange_rate','background':'#007FA3','shapes':SHAPES},job)
     assert icon['ok'] and manager.has_icon('exchange_rate')
     assert store.get_conversation(conv['id'])['domains']==['exchange_rate']
+
+
+@pytest.mark.parametrize('content,secret', [
+    ('{"password": "json-password", "host": "lamp.local"}', 'json-password'),
+    ("{'api_key': 'python-key', 'host': 'lamp.local'}", 'python-key'),
+    ('{"refresh_token": "refresh-value"}', 'refresh-value'),
+    ('{"nested": {"client_secret": "client-value"}}', 'client-value'),
+    ('Authorization: Bearer bearer-value', 'bearer-value'),
+    ('Authorization: Basic basic-value', 'basic-value'),
+    ('X-API-Key: header-value', 'header-value'),
+    ('https://alice:url-password@example.org/path?token=url-token&ok=yes', 'url-password'),
+    ('https://example.org/path?api_key=query-value&ok=yes', 'query-value'),
+    ('{"Authorization": "Bearer json-bearer"}', 'json-bearer'),
+    (r'{"message": "{\"api_key\": \"escaped-value\"}"}', 'escaped-value'),
+])
+def test_redact_common_log_secret_formats(content,secret):
+    result=redact(content)
+    assert secret not in result
+    assert '[REDACTED]' in result
+
+
+def test_redact_keeps_non_secret_diagnostics_and_valid_json():
+    data={'password':'sensitive','name':'Lamp','host':'lamp.local'}
+    result=json.loads(redact(json.dumps(data)))
+    assert result=={'password':'[REDACTED]','name':'Lamp','host':'lamp.local'}
+    assert redact('host=lamp.local brightness=100')=='host=lamp.local brightness=100'
+
+
+def test_redact_data_recursively_masks_structured_records():
+    record={'message':{'credentials':{'refresh_token':'private-token'},
+                       'device':'lamp.local'}, 'list':[{'api_key':'second-secret'}]}
+    result=redact_data(record)
+    assert result['message']['credentials']=='[REDACTED]'
+    assert result['message']['device']=='lamp.local'
+    assert result['list'][0]['api_key']=='[REDACTED]'
+
+
+def test_core_log_redacts_json_credentials_before_returning_to_agent():
+    ha=HAClient('fake')
+    content='[custom_components.ai_usd_eur] ERROR {"password": "json-secret", "host": "lamp.local"}'
+    ha.client=httpx.Client(transport=httpx.MockTransport(lambda request:httpx.Response(200,request=request,text=content)))
+    output=ha.logs('ai_usd_eur')['logs']
+    assert 'json-secret' not in output
+    assert 'lamp.local' in output

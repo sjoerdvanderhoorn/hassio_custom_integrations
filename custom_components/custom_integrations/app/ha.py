@@ -17,12 +17,64 @@ SUPERVISOR = os.getenv("SUPERVISOR_URL", "http://supervisor").rstrip("/")
 WS_URL = os.getenv("HA_WS_URL", "ws://supervisor/core/websocket")
 
 
+# Common secret-bearing field names in structured logs and exception text.
+_SECRET_FIELD = (
+    r"(?:x[-_]?api[-_]?key|api[-_]?key|access[-_]?token|refresh[-_]?token|"
+    r"oauth[-_]?token|id[-_]?token|session[-_]?token|client[-_]?secret|"
+    r"private[-_]?key|x[-_]?auth[-_]?token|authorization|set[-_]?cookie|"
+    r"password|passwd|pwd|credential(?:s)?|secret|sessionid|cookie|token)"
+)
+_SECRET_KEY = re.compile(rf"^{_SECRET_FIELD}$", re.I)
+_SECRET_ASSIGNMENT = re.compile(
+    rf"""(?P<prefix>(?<![\w-])(?P<quote>["']?){_SECRET_FIELD}(?P=quote)\s*[:=]\s*)"""
+    r"""(?P<value>"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}&\[\]#\r\n]+)""",
+    re.I,
+)
+_ESCAPED_SECRET_ASSIGNMENT = re.compile(
+    rf"""(?P<prefix>\\["']{_SECRET_FIELD}\\["']\s*[:=]\s*\\["'])(?P<value>(?:\\.|(?!\\["']).)*?)(?=\\["'])""",
+    re.I,
+)
+
+
 def redact(text: str) -> str:
-    """Best-effort redaction. User must avoid exposing credentials in device logs."""
-    text = re.sub(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|client[_-]?secret|password|authorization)\s*[:=]\s*)[^\s,;}]+", r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)([?&](?:key|token|password|secret)=)[^&\s]+", r"\1[REDACTED]", text)
+    """Best-effort redaction of common secrets in logs; not a security boundary."""
+    text = str(text)
+    # Handle nested, already-escaped JSON representations first.
+    text = _ESCAPED_SECRET_ASSIGNMENT.sub(
+        lambda match: match.group('prefix') + '[REDACTED]', text
+    )
+
+    def mask_assignment(match):
+        value = match.group('value')
+        quote = value[:1] if value.startswith(("'", '"')) else ''
+        return match.group('prefix') + (quote + '[REDACTED]' + quote if quote else '[REDACTED]')
+
+    text = _SECRET_ASSIGNMENT.sub(mask_assignment, text)
+    # Unquoted HTTP headers may have multiword values (e.g. Bearer <token>).
+    text = re.sub(
+        r"(?im)(\b(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-API-Key|X-Auth-Token)\s*[:=]\s*)[^\r\n]+",
+        r"\1[REDACTED]", text
+    )
+    text = re.sub(r"(?i)\b(Bearer|Basic)\s+[^\s,;}\]\"]+", r"\1 [REDACTED]", text)
+    text = re.sub(r"(?i)\b(https?://)[^\s/@]+@", r"\1[REDACTED]@", text)
+    text = re.sub(
+        rf"(?i)([?&#](?:{_SECRET_FIELD})=)[^&\s#]+",
+        r"\1[REDACTED]", text
+    )
     return text
+
+
+def redact_data(value):
+    """Mask sensitive mapping fields before JSON-serializing structured logs."""
+    if isinstance(value, dict):
+        return {
+            key: '[REDACTED]' if isinstance(key, str) and _SECRET_KEY.fullmatch(key)
+            else redact_data(part)
+            for key, part in value.items()
+        }
+    if isinstance(value, (tuple, list)):
+        return [redact_data(part) for part in value]
+    return redact(value) if isinstance(value, str) else value
 
 
 class HAClient:
@@ -133,8 +185,8 @@ class HAClient:
             if exc.response.status_code==401:
                 raise RuntimeError('Supervisor authentication failed while reading Core logs. Restart the app and check its Supervisor configuration; never paste the Supervisor token into chat.') from exc
             raise
-        if isinstance(raw, dict):
-            raw = json.dumps(raw, ensure_ascii=False)
+        if isinstance(raw, (dict, list)):
+            raw = json.dumps(redact_data(raw), ensure_ascii=False)
         lines = str(raw).splitlines()[-8000:]
         needles = (f"custom_components.{domain}", f"custom_components/{domain}", f"[{domain}]", f"homeassistant.components.{domain}")
         matching = set()

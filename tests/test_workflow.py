@@ -10,7 +10,8 @@ from app.integrations import IntegrationManager, MARKER
 
 class FakeHA:
     def __init__(self):
-        self.configured=[];self.calls=[];self.offline=False;self.flow_type='form';self.mutate_error=False;self.state='on'
+        self.configured=[];self.calls=[];self.offline=False;self.flow_type='form';self.mutate_error=False;self.state='on';self.boot_id='core-before'
+    def core_generation(self): return self.boot_id
     def check(self):
         if self.offline: raise RuntimeError('Core offline')
         return {'connected':True}
@@ -52,6 +53,7 @@ def test_install_restart_resume_configure_verify(setup):
     item=service.deploy(item['id']);assert item['phase']=='awaiting_restart'
     assert not ha.calls
     item=service.restart(item['id']);assert item['phase']=='waiting_core'
+    ha.boot_id='core-after'
     # Simulate both app and Core restarting before configuration.
     restored=Store(store.path.parent);service=Installations(restored,manager,ha)
     item=wait_now(service,item)
@@ -76,6 +78,7 @@ def test_pairing_is_guided_and_reconciled_without_replay(setup):
     store,manager,ha,service,conv=setup
     ha.flow_type='external'
     item=service.prepare('test_lamp',{},conv);service.deploy(item['id']);service.restart(item['id']);wait_now(service,item)
+    ha.boot_id='core-after'
     assert service.advance(item['id'])['phase']=='needs_input'
     item=service.get(item['id']);assert item['flow_id']=='pair'
     assert 'secret' not in json.dumps(item)
@@ -243,6 +246,7 @@ def test_stop_during_config_http_call_prevents_the_next_submission(setup):
     store,manager,ha,service,conv=setup
     item=service.prepare('test_lamp',{'host':'lamp.local'},conv)
     service.deploy(item['id']);service.restart(item['id']);wait_now(service,item)
+    ha.boot_id='core-after'
     entered=threading.Event();release=threading.Event();paused=threading.Event();original=ha.core
     def waiting_core(method,path,**kwargs):
         if method=='POST' and path.endswith('/flow'):
@@ -258,3 +262,66 @@ def test_stop_during_config_http_call_prevents_the_next_submission(setup):
         release.set();worker.join(2);pauser.join(2)
     assert service.get(item['id'])['phase']=='paused'
     assert not any(len(call)>1 and call[1].endswith('/one') for call in ha.calls)
+
+
+def test_restart_request_crash_before_ack_resumes_after_new_core_boot(setup):
+    store,manager,ha,service,conv=setup
+    item=service.prepare('test_lamp',{'host':'lamp.local'},conv)
+    service.deploy(item['id'])
+    def interrupted_restart():
+        ha.calls.append(('restart',))
+        raise SystemExit('Simulated Core stopping the integration before restart acknowledgement')
+    ha.restart_core=interrupted_restart
+    with pytest.raises(SystemExit):
+        service.restart(item['id'])
+    assert service.get(item['id'])['phase']=='restart_requested'
+    assert service.get(item['id'])['restart_core_id']=='core-before'
+    ha.boot_id='core-after'
+    service=Installations(Store(store.path.parent),manager,ha)
+    assert service.get(item['id'])['phase']=='waiting_core'
+    assert service.advance(item['id'])['phase']=='verifying'
+    assert service.advance(item['id'])['phase']=='complete'
+    assert ha.calls.count(('restart',))==1
+
+
+def test_reloading_builder_does_not_count_as_core_restart(setup):
+    store,manager,ha,service,conv=setup
+    item=service.prepare('test_lamp',{'host':'lamp.local'},conv)
+    service.deploy(item['id'])
+    service.restart(item['id'])
+    service=Installations(Store(store.path.parent),manager,ha)
+    item=wait_now(service,item)
+    assert service.advance(item['id'])['phase']=='waiting_core'
+    assert ha.calls==[('restart',)]
+    item=service.get(item['id'])
+    item['deadline']=time.time()-1
+    service.store.put('installations',item['id'],item)
+    assert service.advance(item['id'])['phase']=='needs_input'
+    assert ha.calls==[('restart',)]
+
+
+def test_restart_response_error_is_reconciled_without_restarting_twice(setup):
+    store,manager,ha,service,conv=setup
+    item=service.prepare('test_lamp',{'host':'lamp.local'},conv)
+    service.deploy(item['id'])
+    def disconnect():
+        ha.calls.append(('restart',))
+        raise RuntimeError('Core connection closed')
+    ha.restart_core=disconnect
+    item=service.restart(item['id'])
+    assert item['phase']=='waiting_core'
+    ha.boot_id='core-after'
+    assert service.advance(item['id'])['phase']=='verifying'
+    assert ha.calls.count(('restart',))==1
+
+
+def test_waiting_core_job_does_not_configure_until_core_changes(setup):
+    store,manager,ha,service,conv=setup
+    item=service.prepare('test_lamp',{'host':'lamp.local'},conv)
+    service.deploy(item['id'])
+    item=service.restart(item['id'])
+    item=wait_now(service,item)
+    assert service.advance(item['id'])['phase']=='waiting_core'
+    assert not [call for call in ha.calls if len(call)>1 and '/flow' in call[1]]
+    ha.boot_id='core-after'
+    assert service.advance(item['id'])['phase']=='verifying'

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.4
+
+- Resume approved integration configuration after a real Core restart, even if the restart
+  terminates the agent before it can persist the HTTP response. A Core boot marker prevents
+  merely reloading the builder from triggering setup against old Python code. An unconfirmed
+  restart does not get replayed and eventually asks for manual intervention.
+- Expand redaction of logs and agent-visible errors to include quoted JSON/Python dictionary
+  credentials, nested structured log records, authorization headers, Basic/Bearer tokens,
+  sensitive URL query parameters and URL userinfo. Non-secret diagnostics remain visible.
+- Add regression tests for restart interruptions, unchanged Core boots and secret-bearing
+  log formats.
+
 ## 1.0.3
 
 Changes since published version 1.0.1 (including the improvements previously supplied as local test builds).

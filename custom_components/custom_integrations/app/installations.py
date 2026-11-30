@@ -35,7 +35,16 @@ class Installations:
             elif item['phase'] in {'configuring','submitting','handing_over'}:
                 self.update(item, 'reconciling', 'Checking whether interrupted configuration finished; input will not be replayed.')
             elif item['phase'] == 'restart_requested':
-                self.update(item, 'reconciling', 'Restart request was interrupted. Checking configuration without requesting another restart.')
+                if item.get('restart_core_id'):
+                    # The request may have stopped Core before its acknowledgement
+                    # was persisted. Do not restart again; wait for a new Core boot.
+                    self.update(item, 'waiting_core',
+                                'Checking whether Home Assistant restarted; configuration will resume automatically.',
+                                not_before=0)
+                else:
+                    # Older jobs have no boot marker, so a restart is unprovable.
+                    self.update(item, 'reconciling',
+                                'Restart outcome is uncertain; check Home Assistant before continuing.')
 
     def list(self):
         return list(self.store.records('installations').values())
@@ -54,6 +63,12 @@ class Installations:
             logger.info('Installation phase | domain=%s | phase=%s',item['domain'],phase)
         self.store.put('installations', item['id'], item)
         return item
+
+    def core_boot_id(self):
+        # A stable identifier for this Home Assistant Core process. Reloading
+        # this integration must not be mistaken for restarting Home Assistant.
+        getter = getattr(self.ha, 'core_generation', None)
+        return getter() if callable(getter) else None
 
     def pause_requested(self, conversation):
         return bool(self.store.records('controls').get(conversation,{}).get('pause_installations'))
@@ -94,13 +109,23 @@ class Installations:
             item = self.get(ident)
             if item['phase'] != 'awaiting_restart':
                 raise ValueError('This installation is not waiting for restart approval')
-            self.update(item, 'restart_requested', 'Requesting the approved Home Assistant restart.')
+            # Persist the Core generation and deadline BEFORE requesting the
+            # restart. A successful restart can terminate this Python process
+            # before the call returns or any further state can be saved.
+            boot_id = self.core_boot_id()
+            self.update(item, 'restart_requested', 'Requesting the approved Home Assistant restart.',
+                        restart_core_id=boot_id, deadline=time.time()+300)
             try:
                 self.ha.restart_core()
             except Exception as exc:
-                return self.update(item, 'interrupted', 'Restart outcome is uncertain. Check Home Assistant before continuing.', error=redact(str(exc))[:500])
-            return self.update(item, 'waiting_core', 'Waiting for Home Assistant; configuration will continue automatically.',
-                               not_before=time.time()+10, deadline=time.time()+300)
+                # The request may already have reached Core. Never issue it a
+                # second time; observe the next boot and reconcile instead.
+                return self.update(item, 'waiting_core',
+                                   'Restart response was interrupted; checking for a new Home Assistant boot.',
+                                   not_before=0, last_error=redact(str(exc))[:500])
+            return self.update(item, 'waiting_core',
+                               'Waiting for a new Home Assistant boot; configuration will continue automatically.',
+                               not_before=time.time()+10)
 
     def continue_after_manual_restart(self, ident):
         """Explicit user action, never another restart or deployment."""
@@ -114,7 +139,8 @@ class Installations:
             if not (self.manager.installed_path(item['domain']) / MARKER).is_file():
                 raise ValueError('Managed integration code is not installed')
             return self.update(item, 'waiting_core', 'Checking Home Assistant after your confirmation.',
-                               not_before=0, deadline=time.time()+300, attempts=0)
+                               not_before=0, deadline=time.time()+300, attempts=0,
+                               restart_core_id=None)
 
     def pause_conversation(self, conversation):
         # Persist the request immediately, even when a Core HTTP call holds the worker lock.
@@ -217,6 +243,18 @@ class Installations:
                     return self.update(item, 'verifying', 'Configuration exists; waiting for setup and registered entities.',
                                        entries=entries, entities=entities, attempts=attempts)
                 if item['phase'] == 'waiting_core':
+                    # Do not configure code in the old Core process. A
+                    # reloaded builder is not proof the new Python modules
+                    # were imported. Jobs without a generation (from earlier
+                    # releases or confirmed manual restarts) retain the
+                    # existing user-confirmed continuation behavior.
+                    previous_boot = item.get('restart_core_id')
+                    current_boot = self.core_boot_id()
+                    if previous_boot and (not current_boot or current_boot == previous_boot):
+                        if time.time() > item.get('deadline', time.time()+1):
+                            return self.update(item, 'needs_input',
+                                               'A Home Assistant Core restart was not confirmed. Check Core, then continue manually.')
+                        return item
                     return self._configure(item)
                 if item['phase'] == 'reconciling':
                     return self.update(item, 'needs_input', 'An action was interrupted. Check the saved flow in Home Assistant; it has not been resubmitted.')

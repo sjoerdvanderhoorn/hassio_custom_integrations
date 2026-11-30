@@ -2,13 +2,18 @@
 from __future__ import annotations
 import asyncio
 import json
+import uuid
 from homeassistant import const as ha_const
-from .app.ha import HAClient, redact
+from .const import DOMAIN
+from .app.ha import HAClient, redact, redact_data
 from .app.integrations import validate_domain, MARKER
 
 class NativeHA(HAClient):
     def __init__(self,hass):
         self.hass=hass
+        # Kept in hass.data across integration reloads, regenerated when Core
+        # starts a new process. No timestamp or network-dependent heuristic.
+        self.boot_id=hass.data.setdefault(DOMAIN+'_core_boot_id', uuid.uuid4().hex)
         self.token=''
         self.closed=False
         self.manager=None
@@ -29,6 +34,9 @@ class NativeHA(HAClient):
         if not self.manager: raise ValueError('Integration manager unavailable')
         if not self.manager.workspace(domain).exists() and not (self.manager.installed_path(domain)/MARKER).is_file():
             raise ValueError('Only managed integrations are accessible')
+
+    def core_generation(self):
+        return self.boot_id
 
     def check(self):
         async def run():
@@ -70,7 +78,7 @@ class NativeHA(HAClient):
             prefix='custom_components.'+domain
             matches=[record for record in records if (str(record.get('name',''))==prefix or str(record.get('name','')).startswith(prefix+'.')) or f'custom_components/{domain}/' in str(record.get('source',''))]
             selected=matches[:max(5,min(int(limit),200))]
-            return {'domain':domain,'logs':redact('\n'.join(json.dumps(r,default=str) for r in selected))[:18000],
+            return {'domain':domain,'logs':redact('\n'.join(json.dumps(redact_data(r),default=str) for r in selected))[:18000],
                     'matching_lines':len(selected),'source':'Home Assistant system_log warning/error buffer; not the full raw log'}
         return self.submit(run())
 

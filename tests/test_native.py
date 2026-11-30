@@ -178,3 +178,25 @@ def test_native_config_flow_and_options_keep_key_out_of_forms(modules,monkeypatc
     assert 'secret' not in str(form['data_schema'])
     saved=asyncio.run(options.async_step_init({'openai_api_key':'','model':'m','auto_deploy':False,'auto_restart':False}))
     assert saved['data']['openai_api_key']=='replacement-secret'
+
+
+def test_native_boot_marker_survives_reload_but_not_new_core(adapter):
+    client,_=adapter
+    same_core=type(client)(client.hass)
+    assert same_core.core_generation()==client.core_generation()
+    assert same_core.core_generation()
+    client.hass.data.pop('custom_integrations_core_boot_id')
+    new_core=type(client)(client.hass)
+    assert new_core.core_generation()!=client.core_generation()
+
+
+def test_native_logs_redact_structured_json_fields(adapter):
+    client,_=adapter
+    records=[{'name':'custom_components.test_lamp',
+              'message':{'password':'json-secret','host':'lamp.local'},
+              'nested':{'refresh_token':'refresh-secret'}}]
+    client.hass.data['system_log'].records.to_list=lambda:records
+    output=client.logs('test_lamp')['logs']
+    assert 'json-secret' not in output
+    assert 'refresh-secret' not in output
+    assert 'lamp.local' in output

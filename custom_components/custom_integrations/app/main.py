@@ -12,6 +12,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from .agent import AgentBridge, Jobs
@@ -100,16 +101,24 @@ def create_app(data_dir: Path | None = None, ha_dir: Path | None = None, options
         if active['job'] and jobs.get(active['job']).get('status') in {'working','approval_required','stopping','stop_unconfirmed'}:
             raise HTTPException(409, 'Stop the agent before managing integration files')
 
+    def import_archive(raw: bytes):
+        # Parsing and installing the archive performs blocking filesystem work.
+        # Run this together with its lock in FastAPI's threadpool.
+        with active_lock:
+            require_idle()
+            try:
+                return transfers.import_zip(raw)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(400, redact(str(exc))) from exc
+
     @app.post('/api/integrations/import')
     async def import_integration(request: Request):
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
-            if len(raw)>MAX_ARCHIVE: raise HTTPException(413, 'ZIP exceeds the 2 MB upload limit')
-        with active_lock:
-            require_idle()
-            try: return transfers.import_zip(bytes(raw))
-            except (ValueError, OSError) as exc: raise HTTPException(400, redact(str(exc))) from exc
+            if len(raw) > MAX_ARCHIVE:
+                raise HTTPException(413, 'ZIP exceeds the 2 MB upload limit')
+        return await run_in_threadpool(import_archive, bytes(raw))
 
     @app.get('/api/integrations/{domain}/share')
     def share_integration(domain: str):
